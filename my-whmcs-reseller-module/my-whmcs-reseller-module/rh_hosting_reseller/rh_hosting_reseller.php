@@ -1,347 +1,277 @@
 <?php
 /**
- * RH Hosting Reseller — WHMCS Server Module
+ * RH Hosting Reseller - WHMCS Server Module (v2.0.0)
  * ─────────────────────────────────────────────
  * Install on CHILD WHMCS
  * Path: /modules/servers/rh_hosting_reseller/rh_hosting_reseller.php
+ *
+ * One module for every service type you resell: hosting, VPS and licences.
+ * The client area / admin service page switches automatically (templates/hosting.tpl, vps.tpl, license.tpl, default.tpl)
+ * based on the service_type the parent reports. VPS and licence screens talk to the parent API through this module,
+ * so your customers never see the provider (Contabo, ResellerCenter, ...) or any provider credentials.
  */
 
 if (!defined('WHMCS')) die('Direct access not permitted');
 
-// ── Module metadata ───────────────────────────────────────────
+use WHMCS\Database\Capsule;
+
 function rh_hosting_reseller_MetaData(): array
 {
     return [
-        'DisplayName'            => 'RH Hosting Reseller',
-        'APIVersion'             => '1.2',
-        'RequiresServer'         => true,
-        'DefaultNonSSLPort'      => '80',
-        'DefaultSSLPort'         => '443',
-        'ServiceSingleSignOnLabel'=> 'Login to Realhost Panel',
+        'DisplayName'              => 'RH Hosting Reseller',
+        'APIVersion'               => '1.2',
+        'RequiresServer'           => true,
+        'DefaultNonSSLPort'        => '80',
+        'DefaultSSLPort'           => '443',
+        'ServiceSingleSignOnLabel' => 'Login to Realhost Panel',
     ];
 }
 
-// ── Config fields shown on the Server record ──────────────────
-// ── Internal: cache products list to local module JSON file ──
+// ── Product list cache (filled by "Test Connection") ──────────
 function _rh_hosting_cacheProducts(array $server): array
 {
     $resp = _rh_hosting_call($server, 'getCatalogue', [], false);
-    $products = $resp['products'] ?? [];
-    
     $options = [];
-    foreach ($products as $prod) {
-        // Skip hidden or retired products if the property exists
+    foreach (($resp['products'] ?? []) as $prod) {
         if (!empty($prod['hidden']) || (isset($prod['retired']) && $prod['retired'])) {
             continue;
         }
-
         $pid  = $prod['id'] ?? $prod['pid'] ?? '';
         $name = $prod['name'] ?? 'Product #' . $pid;
-        
         if ($pid) {
             $options[$pid] = $name . ' (PID: ' . $pid . ')';
         }
     }
-
-    // Save directly inside the module directory
-    $cacheFile = __DIR__ . '/products_cache.json';
-    @file_put_contents($cacheFile, json_encode($options, JSON_PRETTY_PRINT));
-
+    @file_put_contents(__DIR__ . '/products_cache.json', json_encode($options, JSON_PRETTY_PRINT));
     return $options;
 }
 
-// ── Internal: get cached products list from module directory ──
 function _rh_hosting_getCachedProducts(): array
 {
     $cacheFile = __DIR__ . '/products_cache.json';
-
     if (file_exists($cacheFile)) {
         $data = json_decode(file_get_contents($cacheFile), true);
         if (is_array($data) && !empty($data)) {
             return $data;
         }
     }
-
     return [];
 }
 
-// ── Config fields shown on the Server record / Product config ─
 function rh_hosting_reseller_ConfigOptions(array $params = []): array
 {
-    // Load products from the local module JSON file
     $productOptions = _rh_hosting_getCachedProducts();
-
-    if (empty($productOptions)) {
-        $productOptions = ['' => '— Please Test Server Connection first to load products —'];
-    } else {
-        $productOptions = ['' => '— Select Parent Product —'] + $productOptions;
-    }
+    $productOptions = empty($productOptions)
+        ? ['' => '— Please Test Server Connection first to load products —']
+        : ['' => '— Select Parent Product —'] + $productOptions;
 
     return [
-        1 => [
-            'FriendlyName' => 'Parent Product PID',
-            'Type'         => 'dropdown',
-            'Options'      => $productOptions,
-            'Description'  => 'Select the corresponding product from the parent panel catalogue.',
-        ],
-        2 => [
-            'FriendlyName' => 'Billing Cycle Override',
-            'Type'         => 'dropdown',
-            'Options'      => 'monthly,quarterly,semiannually,annually,biennially,triennially',
-            'Description'  => 'Force a specific billing cycle. Leave empty to inherit from order.',
-        ],
+        1 => ['FriendlyName' => 'Parent Product PID', 'Type' => 'dropdown', 'Options' => $productOptions,
+              'Description' => 'Select the corresponding product from the parent panel catalogue.'],
+        2 => ['FriendlyName' => 'Billing Cycle Override', 'Type' => 'dropdown', 'Options' => 'monthly,quarterly,semiannually,annually,biennially,triennially',
+              'Description' => 'Force a specific billing cycle. Leave empty to inherit from order.'],
     ];
 }
-// ── Internal: get server credentials from WHMCS server record ─
+
+// ── Server record -> API connection ───────────────────────────
 function _rh_hosting_getServer(array $params): array
 {
-    $hostname = trim($params['serverhostname'], '/');
-    // Ensure hostname doesn't contain protocol if user accidentally left it
-    $hostname = preg_replace('#^https?://#', '', $hostname);
-    
-    // Build clean API URL automatically
-    $apiUrl = 'https://' . $hostname . '/modules/addons/rh_reseller_parent/api.php';
-
+    $hostname = preg_replace('#^https?://#', '', trim($params['serverhostname'], '/'));
     return [
-        'api_url'     => $apiUrl,
-        'api_key'     => trim($params['serveraccesshash'] ?? ''), // Child API Key stored in "Access Hash"
-        'admin_email' => trim($params['serverusername'] ?? ''),   // Reseller Admin Email stored in "Username"
-        'admin_pass'  => trim($params['serverpassword'] ?? ''),   // Reseller Admin Password stored in "Password"
+        'api_url'     => 'https://' . $hostname . '/modules/addons/rh_reseller_parent/api.php',
+        'api_key'     => trim($params['serveraccesshash'] ?? ''),   // API key stored in "Access Hash"
+        'admin_email' => trim($params['serverusername'] ?? ''),     // reseller account email stored in "Username"
+        'admin_pass'  => trim($params['serverpassword'] ?? ''),     // optional: approved resellers log in with email + API key only
     ];
 }
 
-// ── Internal: authenticate and cache reseller token for 30 mins ─
+function _rh_hosting_tokenFile(array $server): string
+{
+    return sys_get_temp_dir() . '/rh_hosting_token_' . md5($server['api_url'] . $server['api_key'] . $server['admin_email']) . '.json';
+}
+
 function _rh_hosting_getToken(array $server): string
 {
-    // Generate unique cache file name based on server URL/API key to support multi-server setups safely
-    $cacheKey    = md5($server['api_url'] . $server['api_key'] . $server['admin_email']);
-    $cacheFile   = sys_get_temp_dir() . '/rh_hosting_token_' . $cacheKey . '.json';
-    $cacheExpiry = 1800; // 30 minutes in seconds
-
+    $cacheFile = _rh_hosting_tokenFile($server);
     if (file_exists($cacheFile)) {
-        $cacheData = json_decode(file_get_contents($cacheFile), true);
-        if ($cacheData && isset($cacheData['token'], $cacheData['expires']) && time() < $cacheData['expires']) {
-            return $cacheData['token'];
+        $c = json_decode(file_get_contents($cacheFile), true);
+        if ($c && isset($c['token'], $c['expires']) && time() < $c['expires']) {
+            return $c['token'];
         }
     }
-
-    if (empty($server['admin_email']) || empty($server['admin_pass'])) {
+    if (empty($server['admin_email'])) {
         return '';
     }
-
-    // Call parent authentication endpoint
-    $resp = _rh_hosting_call($server, 'auth', [
-        'email'    => $server['admin_email'],
-        'password' => $server['admin_pass'],
-    ], false);
-
+    $payload = ['email' => $server['admin_email']];
+    if (!empty($server['admin_pass'])) {
+        $payload['password'] = $server['admin_pass'];
+    }
+    $resp = _rh_hosting_call($server, 'auth', $payload, false);
     if (($resp['status'] ?? '') !== 'success') {
         return '';
     }
-
     $token = $resp['token'] ?? '';
     if ($token) {
-        $cacheData = [
-            'token'   => $token,
-            'expires' => time() + $cacheExpiry
-        ];
-        @file_put_contents($cacheFile, json_encode($cacheData));
+        @file_put_contents($cacheFile, json_encode(['token' => $token, 'expires' => time() + 1700]));
+        @chmod($cacheFile, 0600);   // the token is a credential - never world-readable
     }
-
     return $token;
 }
 
-// ── Internal: make an API call to the parent ──────────────────
+function _rh_hosting_forgetToken(array $server): void
+{
+    @unlink(_rh_hosting_tokenFile($server));
+}
+
 function _rh_hosting_call(array $server, string $action, array $params = [], bool $withToken = true, string $token = ''): array
 {
-    $headers = [
-        'X-RH-API-Key: ' . $server['api_key'],
-        'Accept: application/json',
-    ];
-
+    $headers = ['X-RH-API-Key: ' . $server['api_key'], 'Accept: application/json'];
     if ($withToken) {
-        if (!$token) {
-            $token = _rh_hosting_getToken($server);
-        }
+        $token = $token ?: _rh_hosting_getToken($server);
         if ($token) {
             $headers[] = 'X-RH-User-Token: ' . $token;
         }
     }
+    $postfields = http_build_query(array_merge($params, ['action' => $action]));
+    $response = false;
+    $err = '';
 
-    $postfields = array_merge($params, ['action' => $action]);
-
-    $ch = curl_init();
-    curl_setopt_array($ch, [
-        CURLOPT_URL            => $server['api_url'] . '?action=' . urlencode($action),
-        CURLOPT_POST           => true,
-        CURLOPT_POSTFIELDS     => http_build_query($postfields),
-        CURLOPT_RETURNTRANSFER => true,
-        CURLOPT_HTTPHEADER     => $headers,
-        CURLOPT_SSL_VERIFYHOST => 2,
-        CURLOPT_SSL_VERIFYPEER => true,
-        CURLOPT_TIMEOUT        => 120,
-    ]);
-
-    $response = curl_exec($ch);
-    $err      = curl_error($ch);
-    curl_close($ch);
-
-    if ($err) return ['status' => 'error', 'message' => 'cURL: ' . $err];
-
-    $data = json_decode($response, true);
-    return $data ?: ['status' => 'error', 'message' => 'Invalid JSON: ' . substr($response, 0, 100)];
-}
-
-// ── Internal: fetch products from parent panel for dropdown ──
-function _rh_hosting_getProductsList(array $server): array
-{
-    $resp = _rh_hosting_call($server, 'getProducts', [], false);
-    $products = $resp['services'] ?? [];
-    
-    $options = ['' => '— Select Parent Product —'];
-    foreach ($products as $prod) {
-        $pid   = $prod['id'] ?? $prod['pid'] ?? '';
-        $name  = $prod['name'] ?? $prod['groupname'] . ' - ' . $prod['name'] ?? 'Product #' . $pid;
-        if ($pid) {
-            $options[$pid] = $name . ' (PID: ' . $pid . ')';
+    // IPv4 first (a half-configured IPv6 route otherwise hangs until the timeout), then the system default.
+    foreach ([true, false] as $v4) {
+        $ch = curl_init();
+        $opts = [
+            CURLOPT_URL => $server['api_url'] . '?action=' . urlencode($action), CURLOPT_POST => true, CURLOPT_POSTFIELDS => $postfields,
+            CURLOPT_RETURNTRANSFER => true, CURLOPT_HTTPHEADER => $headers, CURLOPT_SSL_VERIFYHOST => 2, CURLOPT_SSL_VERIFYPEER => true,
+            CURLOPT_CONNECTTIMEOUT => 10, CURLOPT_TIMEOUT => 120,
+        ];
+        if ($v4 && defined('CURL_IPRESOLVE_V4')) {
+            $opts[CURLOPT_IPRESOLVE] = CURL_IPRESOLVE_V4;
+        }
+        curl_setopt_array($ch, $opts);
+        $response = curl_exec($ch);
+        $err = curl_error($ch);
+        $errno = curl_errno($ch);
+        curl_close($ch);
+        if ($response !== false || !in_array($errno, [6, 7, 28], true)) {
+            break;
         }
     }
-    return $options;
+    if ($err && $response === false) {
+        return ['status' => 'error', 'message' => 'cURL: ' . $err];
+    }
+    $data = json_decode((string) $response, true);
+    return $data ?: ['status' => 'error', 'message' => 'Invalid JSON: ' . substr((string) $response, 0, 100)];
+}
+
+/** Authenticated call that logs in again once when the cached token has expired. */
+function _rh_hosting_authedCall(array $server, string $action, array $params = []): array
+{
+    $resp = _rh_hosting_call($server, $action, $params, true);
+    if (($resp['status'] ?? '') === 'error' && stripos((string) ($resp['message'] ?? ''), 'token') !== false) {
+        _rh_hosting_forgetToken($server);
+        $resp = _rh_hosting_call($server, $action, $params, true);
+    }
+    return $resp;
+}
+
+// ── The parent service id lives in the "parent_service_id" custom field of THIS service ──
+function _rh_hosting_customFieldId(int $packageId): ?int
+{
+    $id = Capsule::table('tblcustomfields')->where('type', 'product')->where('relid', $packageId)->where('fieldname', 'LIKE', '%parent_service_id%')->value('id');
+    return $id ? (int) $id : null;
+}
+
+function _rh_hosting_parentServiceId(array $params): ?string
+{
+    $serviceId = (int) ($params['serviceid'] ?? 0);
+    $value = null;
+    if ($serviceId) {
+        $fieldId = _rh_hosting_customFieldId((int) ($params['packageid'] ?? 0));
+        if ($fieldId) {
+            $value = Capsule::table('tblcustomfieldsvalues')->where('fieldid', $fieldId)->where('relid', $serviceId)->value('value');
+        }
+    }
+    if (empty($value)) {
+        $value = $params['customfields']['parent_service_id'] ?? null;
+    }
+    $value = trim((string) $value);
+    return $value !== '' ? $value : null;
+}
+
+function _rh_hosting_saveParentServiceId(array $params, $parentServiceId): bool
+{
+    $fieldId = _rh_hosting_customFieldId((int) ($params['packageid'] ?? 0));
+    if (!$fieldId) {
+        return false;
+    }
+    Capsule::table('tblcustomfieldsvalues')->updateOrInsert(['fieldid' => $fieldId, 'relid' => (int) $params['serviceid']], ['value' => (string) $parentServiceId]);
+    return true;
 }
 
 // ══════════════════════════════════════════════════════════════
 // SERVER MODULE FUNCTIONS
 // ══════════════════════════════════════════════════════════════
-
-/**
- * Create — called when a new order is accepted and needs provisioning.
- */
 function rh_hosting_reseller_CreateAccount(array $params): string
 {
     try {
-        // 1. Enforce that the custom fields array exists and 'parent_service_id' field is attached to the product
         if (!isset($params['customfields']) || !array_key_exists('parent_service_id', $params['customfields'])) {
             return 'error|Setup Error: The "parent_service_id" custom field has not been created or assigned to this product in WHMCS setup.';
         }
+        $server = _rh_hosting_getServer($params);
+        $token  = _rh_hosting_getToken($server);
+        $pid    = $params['configoption1'];
+        $cycle  = $params['configoption2'] ?: ($params['billingcycle'] ?? 'monthly');
 
-        $server    = _rh_hosting_getServer($params);
-        $token     = _rh_hosting_getToken($server);
-        $pid       = $params['configoption1']; // parent product PID
-        $domain    = $params['domain'];
-        $cycle     = $params['configoption2'] ?: ($params['billingcycle'] ?? 'monthly');
-        $serviceid = trim($params['customfields']['parent_service_id']);
-
-        // 2. (Optional safeguard) If you want to require them to put a placeholder or if it's meant to be auto-filled, 
-        // handle it here. But since this field is meant to *store* the returned ID, we ensure the field structure exists.
-        
-        if (!$pid) return 'error|Parent Product PID not configured on server record.';
+        if (!$pid)   return 'error|Parent Product PID not configured on server record.';
         if (!$token) return 'error|Could not authenticate reseller account with parent panel.';
 
-        // 3. Call parent API to create the service
-        $resp = _rh_hosting_call($server, 'createService', [
-            'serviceid'    => $pid,
-            'domain'       => $domain,
-            'billingcycle' => $cycle,
-        ], true, $token);
+        $resp = _rh_hosting_call($server, 'createService', ['serviceid' => $pid, 'domain' => $params['domain'], 'billingcycle' => $cycle], true, $token);
 
         if (($resp['status'] ?? '') === 'success') {
-            $newParentServiceId = $resp['serviceid'] ?? $resp['orderid'] ?? null;
-
-            // 4. Automatically save the returned parent service/order ID into the child's custom field
-            if ($newParentServiceId && function_exists('localAPI')) {
-                localAPI('UpdateClientProduct', [
-                    'serviceid'    => $params['serviceid'],
-                    'customfields' => base64_encode(serialize(['parent_service_id' => $newParentServiceId])),
-                ]);
+            $newId = $resp['serviceid'] ?? $resp['orderid'] ?? null;
+            // UpdateClientProduct needs custom field IDs (not names), so the value is written directly.
+            if ($newId && !_rh_hosting_saveParentServiceId($params, $newId)) {
+                return 'error|Order placed at the parent (#' . $newId . ') but the "parent_service_id" custom field is not assigned to this product.';
             }
-
             return 'success';
         }
-
         if (($resp['status'] ?? '') === 'pending') {
             return 'error|Payment pending on parent panel. Order ID: ' . ($resp['orderid'] ?? '');
         }
-
         return 'error|' . ($resp['message'] ?? 'Unknown error from parent');
     } catch (\Exception $e) {
         return 'error|Exception: ' . $e->getMessage();
     }
 }
 
-/**
- * Suspend — called when an account is suspended.
- */
-function rh_hosting_reseller_SuspendAccount(array $params): string
+function _rh_hosting_lifecycle(array $params, string $action): string
 {
     try {
         $server    = _rh_hosting_getServer($params);
         $token     = _rh_hosting_getToken($server);
-        $serviceid = $params['customfields']['parent_service_id'] ?? null;
-
+        $serviceid = _rh_hosting_parentServiceId($params);
         if (!$serviceid) return 'error|parent_service_id custom field not set on this service.';
         if (!$token)     return 'error|Could not authenticate with parent panel.';
-
-        $resp = _rh_hosting_call($server, 'suspendService', ['serviceid' => $serviceid], true, $token);
+        $resp = _rh_hosting_call($server, $action, ['service_id' => $serviceid], true, $token);
         return ($resp['status'] ?? '') === 'success' ? 'success' : 'error|' . ($resp['message'] ?? 'Failed');
     } catch (\Exception $e) {
         return 'error|' . $e->getMessage();
     }
 }
 
-/**
- * Unsuspend — reactivate a suspended account.
- */
-function rh_hosting_reseller_UnsuspendAccount(array $params): string
-{
-    try {
-        $server    = _rh_hosting_getServer($params);
-        $token     = _rh_hosting_getToken($server);
-        $serviceid = $params['customfields']['parent_service_id'] ?? null;
+function rh_hosting_reseller_SuspendAccount(array $params): string   { return _rh_hosting_lifecycle($params, 'suspendService'); }
+function rh_hosting_reseller_UnsuspendAccount(array $params): string { return _rh_hosting_lifecycle($params, 'unsuspendService'); }
+function rh_hosting_reseller_TerminateAccount(array $params): string { return _rh_hosting_lifecycle($params, 'terminateService'); }
 
-        if (!$serviceid) return 'error|parent_service_id custom field not set.';
-        if (!$token)     return 'error|Could not authenticate with parent panel.';
-
-        $resp = _rh_hosting_call($server, 'unsuspendService', ['serviceid' => $serviceid], true, $token);
-        return ($resp['status'] ?? '') === 'success' ? 'success' : 'error|' . ($resp['message'] ?? 'Failed');
-    } catch (\Exception $e) {
-        return 'error|' . $e->getMessage();
-    }
-}
-
-/**
- * Terminate — cancel and remove an account.
- */
-function rh_hosting_reseller_TerminateAccount(array $params): string
-{
-    try {
-        $server    = _rh_hosting_getServer($params);
-        $token     = _rh_hosting_getToken($server);
-        $serviceid = $params['customfields']['parent_service_id'] ?? null;
-
-        if (!$serviceid) return 'error|parent_service_id custom field not set.';
-        if (!$token)     return 'error|Could not authenticate with parent panel.';
-
-        $resp = _rh_hosting_call($server, 'terminateService', ['serviceid' => $serviceid], true, $token);
-        return ($resp['status'] ?? '') === 'success' ? 'success' : 'error|' . ($resp['message'] ?? 'Failed');
-    } catch (\Exception $e) {
-        return 'error|' . $e->getMessage();
-    }
-}
-
-/**
- * ChangePackage — upgrade or downgrade to a different product.
- */
 function rh_hosting_reseller_ChangePackage(array $params): string
 {
     try {
         $server    = _rh_hosting_getServer($params);
         $token     = _rh_hosting_getToken($server);
-        $serviceid = $params['customfields']['parent_service_id'] ?? null;
+        $serviceid = _rh_hosting_parentServiceId($params);
         $newPid    = $params['configoption1'];
-
         if (!$serviceid || !$newPid) return 'error|parent_service_id or Parent PID missing.';
         if (!$token) return 'error|Could not authenticate.';
-
         $resp = _rh_hosting_call($server, 'upgradeService', ['serviceid' => $serviceid, 'newpid' => $newPid], true, $token);
         return ($resp['status'] ?? '') === 'success' ? 'success' : 'error|' . ($resp['message'] ?? 'Failed');
     } catch (\Exception $e) {
@@ -349,273 +279,268 @@ function rh_hosting_reseller_ChangePackage(array $params): string
     }
 }
 
-/**
- * ChangePassword — change the cPanel/hosting password.
- */
+/** Hosting: control-panel password. VPS: root password. The parent decides which. */
 function rh_hosting_reseller_ChangePassword(array $params): string
 {
     try {
         $server    = _rh_hosting_getServer($params);
         $token     = _rh_hosting_getToken($server);
-        $serviceid = $params['customfields']['parent_service_id'] ?? null;
-
+        $serviceid = _rh_hosting_parentServiceId($params);
         if (!$serviceid) return 'error|parent_service_id custom field not set.';
         if (!$token) return 'error|Could not authenticate.';
 
-        $resp = _rh_hosting_call($server, 'changeServicePW', [
-            'serviceid'       => $serviceid,
-            'servicepassword' => $params['password'],
-        ], true, $token);
-
+        $cap  = _rh_hosting_call($server, 'serviceCapabilities', ['service_id' => $serviceid], true, $token);
+        $type = $cap['service_type'] ?? 'hosting';
+        if ($type === 'license') {
+            return 'error|Licences have no password.';
+        }
+        $resp = $type === 'vps'
+            ? _rh_hosting_call($server, 'vpsPassword', ['service_id' => $serviceid, 'password' => $params['password']], true, $token)
+            : _rh_hosting_call($server, 'changeServicePW', ['serviceid' => $serviceid, 'servicepassword' => $params['password']], true, $token);
         return ($resp['status'] ?? '') === 'success' ? 'success' : 'error|' . ($resp['message'] ?? 'Failed');
     } catch (\Exception $e) {
         return 'error|' . $e->getMessage();
     }
 }
 
-/**
- * LoginLink — generate an SSO link to the parent client area.
- */
 function rh_hosting_reseller_ServiceSingleSignOn(array $params): array
 {
     try {
         $server = _rh_hosting_getServer($params);
         $token  = _rh_hosting_getToken($server);
-
         if (!$token) return ['success' => false, 'errorMessage' => 'Could not authenticate with parent panel.'];
-
         $resp = _rh_hosting_call($server, 'loginRealhost', [], true, $token);
-
         if (($resp['status'] ?? '') === 'success' && !empty($resp['url'])) {
             return ['success' => true, 'redirectTo' => $resp['url']];
         }
-
         return ['success' => false, 'errorMessage' => $resp['message'] ?? 'SSO failed'];
     } catch (\Exception $e) {
         return ['success' => false, 'errorMessage' => $e->getMessage()];
     }
 }
 
-/**
- * TestConnection — verify the server config is correct.
- */
 function rh_hosting_reseller_TestConnection(array $params): array
 {
     try {
-        $server = _rh_hosting_getServer($params);
-        $resp   = _rh_hosting_call($server, 'auth', [
-        'email'    => $server['admin_email'],
-        'password' => $server['admin_pass'],
-    ], false);
-
+        $server  = _rh_hosting_getServer($params);
+        $payload = ['email' => $server['admin_email']];
+        if (!empty($server['admin_pass'])) {
+            $payload['password'] = $server['admin_pass'];
+        }
+        $resp = _rh_hosting_call($server, 'auth', $payload, false);
         if (($resp['status'] ?? '') === 'success') {
-            // Successfully connected! Automatically refresh and update the local module JSON file
             _rh_hosting_cacheProducts($server);
             return ['success' => true, 'error' => ''];
         }
-
         return ['success' => false, 'error' => $resp['message'] ?? 'Ping failed'];
     } catch (\Exception $e) {
         return ['success' => false, 'error' => $e->getMessage()];
     }
 }
 
-/**
- * AdminServicesTabFields — show parent service info in admin.
- */
-function rh_hosting_reseller_AdminServicesTabFields(array $params): array
+// ══════════════════════════════════════════════════════════════
+// VPS / LICENCE AJAX (assets/rhsr.js -> client area AND admin service page)
+// ══════════════════════════════════════════════════════════════
+/** op sent by the browser => [parent API action, allowed parameters, capability that must be enabled] */
+function _rh_hosting_opMap(): array
 {
-    $serviceId = $params['serviceid'] ?? 0;
-    $parentServiceId = null;
+    return [
+        'vps' => [
+            'info' => ['vpsInfo', [], 'info'], 'power' => ['vpsPower', ['op'], 'power'], 'snapshots' => ['vpsSnapshots', [], 'snapshots'],
+            'snapshot_create' => ['vpsSnapshotCreate', ['name', 'description'], 'snapshots'], 'snapshot_delete' => ['vpsSnapshotDelete', ['snapshotId'], 'snapshots'],
+            'snapshot_rollback' => ['vpsSnapshotRollback', ['snapshotId'], 'snapshots'], 'rename' => ['vpsRename', ['name'], 'rename'],
+            'images' => ['vpsImages', [], 'rebuild'], 'rebuild' => ['vpsRebuild', ['imageId'], 'rebuild'], 'rescue' => ['vpsRescue', [], 'rescue'],
+            'password' => ['vpsPassword', ['password'], 'password'],
+        ],
+        'license' => [
+            'info' => ['licenseInfo', [], 'info'], 'help' => ['licenseHelp', [], 'help'], 'changeip' => ['licenseChangeIp', ['ip'], 'changeip'],
+        ],
+    ];
+}
 
-    if ($serviceId && class_exists('WHMCS\Database\Capsule')) {
-        $fieldId = WHMCS\Database\Capsule::table('tblcustomfields')
-            ->where('type', 'product')
-            ->where('relid', $params['packageid'] ?? 0)
-            ->where('fieldname', 'LIKE', '%parent_service_id%')
-            ->value('id');
+function _rh_hosting_json(array $data, int $code = 200): void
+{
+    while (ob_get_level()) {
+        ob_end_clean();
+    }
+    http_response_code($code);
+    header('Content-Type: application/json');
+    echo json_encode($data);
+    exit;
+}
 
-        if ($fieldId) {
-            $parentServiceId = WHMCS\Database\Capsule::table('tblcustomfieldsvalues')
-                ->where('fieldid', $fieldId)
-                ->where('relid', $serviceId)
-                ->value('value');
+/** Handles one AJAX operation for the current service, then exits. The parent service id is NEVER taken from the request. */
+function _rh_hosting_handleAjax(array $params): void
+{
+    $op = (string) ($_POST['rh_op'] ?? '');
+    $parentServiceId = _rh_hosting_parentServiceId($params);
+    if (!$parentServiceId) {
+        _rh_hosting_json(['status' => 'error', 'message' => 'This service is not linked yet.'], 409);
+    }
+    $server = _rh_hosting_getServer($params);
+    $cap  = _rh_hosting_authedCall($server, 'serviceCapabilities', ['service_id' => $parentServiceId]);
+    $type = $cap['service_type'] ?? '';
+    $map  = _rh_hosting_opMap();
+    if (!isset($map[$type][$op])) {
+        _rh_hosting_json(['status' => 'error', 'message' => 'This action is not available for this service.'], 403);
+    }
+    list($action, $allowed, $needCap) = $map[$type][$op];
+    if (!in_array($needCap, (array) ($cap['capabilities'] ?? []), true)) {
+        _rh_hosting_json(['status' => 'error', 'message' => 'This action is not available for this service.'], 403);
+    }
+    $args = ['service_id' => $parentServiceId];
+    foreach ($allowed as $name) {
+        if (isset($_POST[$name])) {
+            $args[$name] = (string) $_POST[$name];
         }
     }
+    _rh_hosting_json(_rh_hosting_authedCall($server, $action, $args) ?: ['status' => 'error', 'message' => 'No answer from the server.']);
+}
 
-    if (empty($parentServiceId)) {
-        $parentServiceId = $params['customfields']['parent_service_id'] ?? null;
+function _rh_hosting_capsFor(array $params, ?string $parentServiceId): array
+{
+    $none = ['type' => 'hosting', 'caps' => []];
+    if (!$parentServiceId) {
+        return $none;
     }
+    $cap = _rh_hosting_authedCall(_rh_hosting_getServer($params), 'serviceCapabilities', ['service_id' => $parentServiceId]);
+    if (($cap['status'] ?? '') !== 'success') {
+        return $none;
+    }
+    return ['type' => (string) ($cap['service_type'] ?? 'hosting'), 'caps' => array_fill_keys((array) ($cap['capabilities'] ?? []), true)];
+}
 
+// ══════════════════════════════════════════════════════════════
+// ADMIN SERVICE PAGE
+// ══════════════════════════════════════════════════════════════
+function rh_hosting_reseller_AdminServicesTabFields(array $params): array
+{
+    $parentServiceId = _rh_hosting_parentServiceId($params);
     $server = _rh_hosting_getServer($params);
     $token  = _rh_hosting_getToken($server);
 
     if (!$token || !$parentServiceId) {
-        return ['Parent Info' => 'parent_service_id custom field not set or auth failed. (Value found: ' . ($parentServiceId ?: 'None') . ')'];
+        return ['Parent Info' => 'parent_service_id custom field not set or auth failed. (Value found: ' . htmlspecialchars($parentServiceId ?: 'None') . ')'];
+    }
+    // The same function answers the admin page's AJAX calls (the admin is logged in, WHMCS has checked the token).
+    if (!empty($_POST['rh_op'])) {
+        _rh_hosting_handleAjax($params);
     }
 
-    $resp = _rh_hosting_call($server, 'getServiceDetails', ['serviceid' => $parentServiceId], true, $token);
+    $resp = _rh_hosting_authedCall($server, 'getServiceDetails', ['serviceid' => $parentServiceId]);
     $svc  = $resp['service'] ?? null;
-
     if (!$svc) {
-        return ['Parent Info' => 'Could not load service ID #' . $parentServiceId . ' from parent panel.'];
+        return ['Parent Info' => 'Could not load service ID #' . htmlspecialchars($parentServiceId) . ' from parent panel.'];
     }
 
-    return [
-        'Parent Service ID'   => $svc['id']           ?? $parentServiceId,
-        'Parent Type'         => strtoupper($svc['service_type'] ?? 'HOSTING'),
-        'Parent Group'        => $svc['groupname']    ?? '—',
-        'Parent Domain'       => $svc['domain']       ?? '—',
-        'Parent Username'     => $svc['username']     ?? '—',
-        'Parent Password'     => $svc['password']     ?? '—',
-        'Parent Status'       => $svc['status']       ?? '—',
-        'Parent Package'      => $svc['name']         ?? '—',
-        'Parent Next Due'     => $svc['nextduedate']  ?? '—',
-    ];
+    $fields = array_map(function ($v) { return htmlspecialchars((string) $v); }, [
+        'Parent Service ID' => $svc['id'] ?? $parentServiceId, 'Parent Type' => strtoupper($svc['service_type'] ?? 'HOSTING'),
+        'Parent Group' => $svc['groupname'] ?? '—', 'Parent Domain' => $svc['domain'] ?? '—', 'Parent Username' => $svc['username'] ?? '—',
+        'Parent Password' => $svc['password'] ?? '—', 'Parent Status' => $svc['status'] ?? '—', 'Parent Package' => $svc['name'] ?? '—',
+        'Parent Next Due' => $svc['nextduedate'] ?? '—',
+    ]);
+
+    $type = strtolower((string) ($svc['service_type'] ?? 'hosting'));
+    if (in_array($type, ['vps', 'license'], true)) {
+        $caps = _rh_hosting_capsFor($params, $parentServiceId);
+        $fields['Manage ' . ($type === 'vps' ? 'VPS' : 'Licence')] = _rh_hosting_adminPanel($type, array_keys($caps['caps']));
+    }
+    return $fields;
 }
-/**
- * ClientArea — Renders custom service management templates based on product type.
- */
- function rh_hosting_reseller_ClientArea(array $params): array
+
+function _rh_hosting_adminPanel(string $type, array $caps): string
 {
-    $serviceId = (int)($params['serviceid'] ?? 0);
-    $parentServiceId = null;
+    $assets = '../modules/servers/rh_hosting_reseller/assets/';
+    $token  = function_exists('generate_token') ? generate_token('plain') : '';
+    return '<link rel="stylesheet" href="' . $assets . 'rhsr.css?v=2">'
+        . '<div class="rhsr rhsr-admin" data-type="' . $type . '" data-ajax="' . htmlspecialchars($_SERVER['REQUEST_URI'] ?? '') . '" data-token="' . htmlspecialchars($token) . '" data-caps="' . htmlspecialchars(implode(',', $caps)) . '"><div class="rhsr-loading">Loading…</div></div>'
+        . '<script src="' . $assets . 'rhsr.js?v=2"></script>';
+}
 
-    // 1. Resolve parent_service_id (custom field first, fallback to params)
-    if ($serviceId && class_exists('WHMCS\Database\Capsule')) {
-        $fieldId = WHMCS\Database\Capsule::table('tblcustomfields')
-            ->where('type', 'product')
-            ->where('relid', $params['packageid'] ?? 0)
-            ->where('fieldname', 'LIKE', '%parent_service_id%')
-            ->value('id');
+function rh_hosting_reseller_AdminCustomButtonArray(): array
+{
+    return ['Sync From Parent' => 'SyncFromParent'];
+}
 
-        if ($fieldId) {
-            $parentServiceId = WHMCS\Database\Capsule::table('tblcustomfieldsvalues')
-                ->where('fieldid', $fieldId)
-                ->where('relid', $serviceId)
-                ->value('value');
+/** Pulls IP / username from the parent into this WHMCS service (fixes drift after changes at the parent). */
+function rh_hosting_reseller_SyncFromParent(array $params): string
+{
+    try {
+        $parentServiceId = _rh_hosting_parentServiceId($params);
+        if (!$parentServiceId) return 'parent_service_id custom field not set.';
+        $resp = _rh_hosting_authedCall(_rh_hosting_getServer($params), 'getServiceDetails', ['serviceid' => $parentServiceId]);
+        $svc = $resp['service'] ?? null;
+        if (!$svc) return $resp['message'] ?? 'Could not load the service from the parent.';
+        $update = [];
+        if (!empty($svc['serverip']) && ($svc['service_type'] ?? '') !== 'license') $update['dedicatedip'] = $svc['serverip'];
+        if (!empty($svc['username'])) $update['username'] = $svc['username'];
+        if ($update) {
+            Capsule::table('tblhosting')->where('id', $params['serviceid'])->update($update);
         }
+        return 'success';
+    } catch (\Exception $e) {
+        return $e->getMessage();
     }
+}
 
-    if (empty($parentServiceId)) {
-        $parentServiceId = $params['customfields']['parent_service_id'] ?? null;
-    }
+// ══════════════════════════════════════════════════════════════
+// CLIENT AREA
+// ══════════════════════════════════════════════════════════════
+function rh_hosting_reseller_ClientArea(array $params): array
+{
+    $err = function (string $message) {
+        return ['templatefile' => 'templates/error', 'vars' => ['error' => $message, 'rhAssets' => rtrim((string) \WHMCS\Config\Setting::getValue('SystemURL'), '/') . '/modules/servers/rh_hosting_reseller/assets/']];
+    };
 
+    $parentServiceId = _rh_hosting_parentServiceId($params);
     $server = _rh_hosting_getServer($params);
     $token  = _rh_hosting_getToken($server);
 
-    if (!$token) {
-        return [
-            'templatefile' => 'templates/error',
-            'vars'         => ['error' => 'Could not authenticate with the master server. Please contact support.'],
-        ];
+    if (!$token) return $err('Could not authenticate with the master server. Please contact support.');
+    if (!$parentServiceId) return $err('This service is not linked to a parent account. Please contact support.');
+
+    // AJAX from the VPS / licence screens (WHMCS has verified the CSRF token and that the service belongs to the logged-in client)
+    if (!empty($_POST['rh_op'])) {
+        _rh_hosting_handleAjax($params);
     }
 
-    if (!$parentServiceId) {
-        return [
-            'templatefile' => 'templates/error',
-            'vars'         => ['error' => 'This service is not linked to a parent account. Please contact support.'],
-        ];
-    }
-
-    $resp = _rh_hosting_call($server, 'getServiceDetails', ['serviceid' => $parentServiceId], true, $token);
+    $resp = _rh_hosting_authedCall($server, 'getServiceDetails', ['serviceid' => $parentServiceId]);
     $svc  = $resp['service'] ?? null;
+    if (!$svc) return $err('Could not load service details from the server. Please try again shortly.');
 
-    if (!$svc) {
-        return [
-            'templatefile' => 'templates/error',
-            'vars'         => ['error' => 'Could not load service details from the server. Please try again shortly.'],
-        ];
-    }
-
-    // 2. Determine which template to render
     $serviceType = strtolower(trim($svc['service_type'] ?? ($resp['service_type'] ?? 'hosting')));
+    $templates = ['hosting' => 'templates/hosting', 'vps' => 'templates/vps', 'license' => 'templates/license'];
+    $typeLabels = ['hosting' => 'Hosting Account', 'vps' => 'Virtual Private Server', 'license' => 'License'];
 
-    $allowedTemplates = [
-        'hosting' => 'templates/hosting',
-        'vps'     => 'templates/vps',
-        'license' => 'templates/license',
-    ];
-
-    // Fall back to the dedicated default.tpl for unmapped/unknown service types
-    $templateFile = $allowedTemplates[$serviceType] ?? 'templates/default';
-
-    $typeLabels = [
-        'hosting' => 'Hosting Account',
-        'vps'     => 'Virtual Private Server',
-        'license' => 'License',
-    ];
-
-    // 3. Live account status (from the remote/parent account)
-    $accountStatus = (string)($svc['status'] ?? 'Unknown');
-    $accountActive = strtolower($accountStatus) === 'active';
-
-    // 4. Resource usage (guard against unlimited/zero limits)
-    $diskUsage = (float)($svc['diskusage'] ?? 0);
-    $diskLimit = (float)($svc['disklimit'] ?? 0);
-    $bwUsage   = (float)($svc['bwusage'] ?? 0);
-    $bwLimit   = (float)($svc['bwlimit'] ?? 0);
-
-    $diskPercent = $diskLimit > 0 ? (int)min(100, round(($diskUsage / $diskLimit) * 100)) : null;
-    $bwPercent   = $bwLimit > 0 ? (int)min(100, round(($bwUsage / $bwLimit) * 100)) : null;
-
-    // 5. Control panel login URLs (only build them when we actually have a hostname)
+    $accountStatus = (string) ($svc['status'] ?? 'Unknown');
+    $diskUsage = (float) ($svc['diskusage'] ?? 0); $diskLimit = (float) ($svc['disklimit'] ?? 0);
+    $bwUsage   = (float) ($svc['bwusage'] ?? 0);   $bwLimit   = (float) ($svc['bwlimit'] ?? 0);
     $hostname  = $svc['serverhostname'] ?? '';
-    $cpanelUrl = $hostname ? 'https://' . $hostname . ':2083/login/' : '';
-    $whmUrl    = $hostname ? 'https://' . $hostname . ':2087/login/' : '';
 
-    $isReseller = (strtolower($svc['hostingtype'] ?? '') === 'reseller')
-        || (stripos($svc['groupname'] ?? '', 'reseller') !== false);
-
-    // 6. WHMCS-native service info belongs to the *child* (billed) service, not
-    //    the remote account — pull it from $params first, fall back to $svc.
-    $serviceName         = $params['packagename'] ?? ($svc['name'] ?? ($typeLabels[$serviceType] ?? 'Service'));
-    $serviceBillingCycle = $params['billingcycle'] ?? ($svc['billingcycle'] ?? '');
-    $serviceRegDate      = $params['regdate'] ?? ($svc['regdate'] ?? '');
-    $serviceNextDueDate  = $params['nextduedate'] ?? ($svc['nextduedate'] ?? '');
-    $serviceNotes        = $svc['notes'] ?? '';
-
-    return [
-        'templatefile' => $templateFile,
-        'vars'         => [
-            // raw payload, kept for anything not explicitly mapped below
-            'parentService' => $svc,
-
-            'service_type'     => $serviceType,
-            'serviceTypeLabel' => $typeLabels[$serviceType] ?? 'Service',
-
-            // WHMCS-native (child/billed) service details
-            'serviceName'         => $serviceName,
-            'serviceBillingCycle' => $serviceBillingCycle ? ucfirst($serviceBillingCycle) : 'N/A',
-            'serviceRegDate'      => $serviceRegDate ?: 'N/A',
-            'serviceNextDueDate'  => $serviceNextDueDate ?: 'N/A',
-            'serviceNotes'        => $serviceNotes,
-
-            // Live remote account details
-            'serviceDomain'   => htmlspecialchars($params['domain'] ?? '', ENT_QUOTES),
-            'serviceUsername' => htmlspecialchars($svc['username'] ?? '', ENT_QUOTES),
-            'servicePassword' => htmlspecialchars($svc['password'] ?? '', ENT_QUOTES),
-            'serverIp'        => htmlspecialchars($svc['serverip'] ?? '', ENT_QUOTES),
-            'serverHostname'  => htmlspecialchars($hostname, ENT_QUOTES),
-
-            'accountStatus' => $accountStatus,
-            'accountActive' => $accountActive,
-
-            'diskusage'   => $diskUsage,
-            'disklimit'   => $diskLimit,
-            'diskPercent' => $diskPercent,
-            'bwusage'     => $bwUsage,
-            'bwlimit'     => $bwLimit,
-            'bwPercent'   => $bwPercent,
-
-            'ns1' => $svc['ns1'] ?? '',
-            'ns2' => $svc['ns2'] ?? '',
-
-            'licensekey' => $svc['licensekey'] ?? '',
-
-            'cpanelUrl'  => $cpanelUrl,
-            'whmUrl'     => $whmUrl,
-            'isReseller' => $isReseller,
-        ],
+    $vars = [
+        'parentService' => $svc, 'service_type' => $serviceType, 'serviceTypeLabel' => $typeLabels[$serviceType] ?? 'Service',
+        'serviceName' => $params['packagename'] ?? ($svc['name'] ?? ($typeLabels[$serviceType] ?? 'Service')),
+        'serviceBillingCycle' => !empty($params['billingcycle']) ? ucfirst($params['billingcycle']) : 'N/A',
+        'serviceRegDate' => $params['regdate'] ?? ($svc['regdate'] ?? 'N/A'), 'serviceNextDueDate' => $params['nextduedate'] ?? ($svc['nextduedate'] ?? 'N/A'),
+        'serviceNotes' => $svc['notes'] ?? '',
+        'serviceDomain' => htmlspecialchars($params['domain'] ?? '', ENT_QUOTES), 'serviceUsername' => htmlspecialchars($svc['username'] ?? '', ENT_QUOTES),
+        'servicePassword' => htmlspecialchars($svc['password'] ?? '', ENT_QUOTES), 'serverIp' => htmlspecialchars($svc['serverip'] ?? '', ENT_QUOTES),
+        'serverHostname' => htmlspecialchars($hostname, ENT_QUOTES),
+        'accountStatus' => $accountStatus, 'accountActive' => strtolower($accountStatus) === 'active',
+        'diskusage' => $diskUsage, 'disklimit' => $diskLimit, 'diskPercent' => $diskLimit > 0 ? (int) min(100, round(($diskUsage / $diskLimit) * 100)) : null,
+        'bwusage' => $bwUsage, 'bwlimit' => $bwLimit, 'bwPercent' => $bwLimit > 0 ? (int) min(100, round(($bwUsage / $bwLimit) * 100)) : null,
+        'ns1' => $svc['ns1'] ?? '', 'ns2' => $svc['ns2'] ?? '', 'licensekey' => $svc['licensekey'] ?? '',
+        'cpanelUrl' => $hostname ? 'https://' . $hostname . ':2083/login/' : '', 'whmUrl' => $hostname ? 'https://' . $hostname . ':2087/login/' : '',
+        'isReseller' => (strtolower($svc['hostingtype'] ?? '') === 'reseller') || (stripos($svc['groupname'] ?? '', 'reseller') !== false),
+        'rhAssets' => rtrim((string) \WHMCS\Config\Setting::getValue('SystemURL'), '/') . '/modules/servers/rh_hosting_reseller/assets/',
+        'rhAjaxUrl' => 'clientarea.php?action=productdetails&id=' . (int) $params['serviceid'],
+        'rhCsrf' => function_exists('generate_token') ? generate_token('plain') : '',
     ];
+
+    if (in_array($serviceType, ['vps', 'license'], true)) {
+        $c = _rh_hosting_capsFor($params, $parentServiceId);
+        $vars['caps'] = $c['caps'];
+        $vars['capsCsv'] = implode(',', array_keys($c['caps']));
+    }
+    return ['templatefile' => $templates[$serviceType] ?? 'templates/default', 'vars' => $vars];
 }
