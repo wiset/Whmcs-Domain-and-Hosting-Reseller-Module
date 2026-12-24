@@ -1,44 +1,16 @@
-<div class="panel panel-default rh-service-panel">
-    <div class="panel-heading">
-        <h3 class="panel-title"><i class="fas fa-key"></i> {$serviceName|default:'License Management'}</h3>
-    </div>
-    <div class="panel-body">
-        <div class="row">
-            <div class="col-sm-8">
-                <p><strong>Package / Edition:</strong> {$serviceName}</p>
-                <p><strong>Registered Domain / IP:</strong> <code>{$serviceDomain|default:'Not Assigned'}</code></p>
-                <p><strong>Billing Cycle:</strong> {$serviceBillingCycle}</p>
-                <p><strong>Status:</strong>
-                    <span class="label {if $accountActive}label-success{else}label-danger{/if}">{$accountStatus}</span>
-                </p>
-
-                {if $licensekey}
-                    <div class="form-group" style="margin-top: 15px;">
-                        <label>License Key:</label>
-                        <div class="input-group">
-                            <input type="text" class="form-control" value="{$licensekey}" readonly id="licenseKeyInput">
-                            <span class="input-group-btn">
-                                <button class="btn btn-default" type="button" onclick="rhCopyLicenseKey(this)">
-                                    <i class="fas fa-copy"></i> Copy
-                                </button>
-                            </span>
-                        </div>
-                    </div>
-                {/if}
-            </div>
-            <div class="col-sm-4 text-right">
-                <p class="text-muted"><small>Next Due Date:<br><strong>{$serviceNextDueDate}</strong></small></p>
-            </div>
-        </div>
-    </div>
+{* Licence: billing summary here; licence details, IP change and install commands drawn by assets/rhsr.js. *}
+<link rel="stylesheet" href="{$rhAssets|escape}rhsr.css?v=2">
+<div class="rhsr-wrap">
+    <section class="rhsr-card">
+        <h3 style="margin-top:0">{$serviceName|escape}</h3>
+        <dl class="rhsr-dl">
+            <div><dt>Status</dt><dd><span class="rhsr-badge {if $accountActive}rhsr-ok{else}rhsr-warn{/if}">{$accountStatus|escape}</span></dd></div>
+            <div><dt>Billing cycle</dt><dd>{$serviceBillingCycle|escape}</dd></div>
+            <div><dt>Registered</dt><dd>{$serviceRegDate|escape}</dd></div>
+            <div><dt>Next due</dt><dd>{$serviceNextDueDate|escape}</dd></div>
+        </dl>
+        {if $serviceNotes}<p class="rhsr-muted">{$serviceNotes|escape|nl2br}</p>{/if}
+    </section>
+    <div class="rhsr" data-type="license" data-ajax="{$rhAjaxUrl|escape}" data-token="{$rhCsrf|escape}" data-caps="{$capsCsv|escape}"><div class="rhsr-loading">Loading license…</div></div>
 </div>
-
-<script>
-function rhCopyLicenseKey(btn) {
-    var input = document.getElementById('licenseKeyInput');
-    navigator.clipboard.writeText(input.value);
-    var original = btn.innerHTML;
-    btn.innerHTML = '<i class="fas fa-check"></i> Copied';
-    setTimeout(function () { btn.innerHTML = original; }, 2000);
-}
-</script>
+<script src="{$rhAssets|escape}rhsr.js?v=2"></script>
