@@ -1,32 +1,16 @@
-<div class="panel panel-default rh-service-panel">
-    <div class="panel-heading">
-        <h3 class="panel-title"><i class="fas fa-server"></i> {$serviceName|default:'Service Overview'}</h3>
-    </div>
-    <div class="panel-body">
-        <div class="row">
-            <div class="col-sm-6">
-                <p><strong>Product Name:</strong> {$serviceName}</p>
-                <p><strong>Associated Domain:</strong>
-                    {if $serviceDomain}
-                        <a href="http://{$serviceDomain}" target="_blank">{$serviceDomain}</a>
-                    {else}
-                        <span class="text-muted">N/A</span>
-                    {/if}
-                </p>
-                <p><strong>Billing Cycle:</strong> {$serviceBillingCycle}</p>
-            </div>
-            <div class="col-sm-6">
-                <p><strong>Registration Date:</strong> {$serviceRegDate}</p>
-                <p><strong>Next Due Date:</strong> {$serviceNextDueDate}</p>
-                <p><strong>Status:</strong>
-                    <span class="label {if $accountActive}label-success{else}label-warning{/if}">{$accountStatus}</span>
-                </p>
-            </div>
-        </div>
-
-        {if $serviceNotes}
-            <hr>
-            <p><strong>Instructions / Notes:</strong><br>{$serviceNotes|nl2br}</p>
-        {/if}
-    </div>
+{* Fallback for service types without their own screen. *}
+<link rel="stylesheet" href="{$rhAssets|escape}rhsr.css?v=2">
+<div class="rhsr-wrap">
+    <section class="rhsr-card">
+        <h3>{$serviceName|escape}</h3>
+        <dl class="rhsr-dl">
+            <div><dt>Service</dt><dd>{$serviceTypeLabel|escape}</dd></div>
+            {if $serviceDomain}<div><dt>Domain / identifier</dt><dd>{$serviceDomain}</dd></div>{/if}
+            <div><dt>Status</dt><dd><span class="rhsr-badge {if $accountActive}rhsr-ok{else}rhsr-warn{/if}">{$accountStatus|escape}</span></dd></div>
+            <div><dt>Billing cycle</dt><dd>{$serviceBillingCycle|escape}</dd></div>
+            <div><dt>Registered</dt><dd>{$serviceRegDate|escape}</dd></div>
+            <div><dt>Next due</dt><dd>{$serviceNextDueDate|escape}</dd></div>
+        </dl>
+        {if $serviceNotes}<p class="rhsr-muted">{$serviceNotes|escape|nl2br}</p>{/if}
+    </section>
 </div>
