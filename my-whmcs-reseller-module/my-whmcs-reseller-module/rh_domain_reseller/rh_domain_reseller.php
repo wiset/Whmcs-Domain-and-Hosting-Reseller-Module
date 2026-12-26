@@ -1,15 +1,17 @@
 <?php
 /**
- * RH Domain Reseller — WHMCS Registrar Module
+ * RH Domain Reseller — WHMCS Registrar Module (v2.0.0)
  * ─────────────────────────────────────────────
  * Install on CHILD WHMCS
  * Path: /modules/registrars/rh_domain_reseller/rh_domain_reseller.php
+ *
+ * Domains are registered, renewed and managed at the parent reseller panel through its API and paid from your prepaid
+ * wallet there. Requires parent module rh_reseller_parent 2.3.1 or newer (domain-name lookups and registrar lock).
  */
 
 if (!defined('WHMCS')) die('Direct access not permitted');
-require_once ROOTDIR . '/modules/registrars/rh_domain_reseller/helpers.php';
+require_once __DIR__ . '/helpers.php';
 
-use WHMCS\Domain\Registrar\Domain;
 use WHMCS\Domain\TopLevel\ImportItem;
 use WHMCS\Results\ResultsList;
 
@@ -17,50 +19,32 @@ use WHMCS\Results\ResultsList;
 function rh_domain_reseller_getConfigArray(): array
 {
     return [
-        'FriendlyName' => [
-            'Type'  => 'System',
-            'Value' => 'RH Domain Reseller',
-        ],
+        'FriendlyName' => ['Type' => 'System', 'Value' => 'RH Domain Reseller'],
         'api_url' => [
-            'FriendlyName' => 'Parent API URL',
-            'Type'         => 'text',
-            'Size'         => 100,
+            'FriendlyName' => 'Parent API URL', 'Type' => 'text', 'Size' => 100,
             'Default'      => 'https://realhostpro.com/modules/addons/rh_reseller_parent/api.php',
-            'Description'  => 'Full URL to the parent panel API endpoint.',
+            'Description'  => 'Full URL to the parent panel API endpoint (shown in your Reseller Dashboard).',
         ],
         'api_key' => [
-            'FriendlyName' => 'Child API Key',
-            'Type'         => 'text',
-            'Size'         => 64,
-            'Description'  => 'The API key generated for this child panel in the parent admin.',
+            'FriendlyName' => 'Child API Key', 'Type' => 'password', 'Size' => 64,
+            'Description'  => 'Your API key from the Reseller Dashboard.',
         ],
         'admin_email' => [
-            'FriendlyName' => 'Reseller Admin Email',
-            'Type'         => 'text',
-            'Size'         => 100,
-            'Description'  => 'Account email on the parent panel used for background cron tasks & TLD syncs.',
+            'FriendlyName' => 'Reseller Account Email', 'Type' => 'text', 'Size' => 100,
+            'Description'  => 'The email of your reseller account on the parent panel.',
         ],
         'admin_password' => [
-            'FriendlyName' => 'Reseller Admin Password',
-            'Type'         => 'text',
-            'Size'         => 100,
-            'Description'  => 'Password for the reseller admin email above.',
+            'FriendlyName' => 'Reseller Account Password (optional)', 'Type' => 'password', 'Size' => 100,
+            'Description'  => 'Not needed for approved resellers - the email and API key are enough. Leave empty.',
         ],
-        'default_ns1' => [
-            'FriendlyName' => 'Default Nameserver 1',
-            'Type'         => 'text',
-            'Size'         => 100,
-            'Default'      => 'ns1.realhostpro.com',
-        ],
-        'default_ns2' => [
-            'FriendlyName' => 'Default Nameserver 2',
-            'Type'         => 'text',
-            'Size'         => 100,
-            'Default'      => 'ns2.realhostpro.com',
+        'default_ns1' => ['FriendlyName' => 'Default Nameserver 1', 'Type' => 'text', 'Size' => 100, 'Default' => 'ns1.realhostpro.com'],
+        'default_ns2' => ['FriendlyName' => 'Default Nameserver 2', 'Type' => 'text', 'Size' => 100, 'Default' => 'ns2.realhostpro.com'],
+        'low_balance' => [
+            'FriendlyName' => 'Low Balance Warning', 'Type' => 'text', 'Size' => 10, 'Default' => '10',
+            'Description'  => 'The admin home widget turns red when your parent wallet falls below this amount.',
         ],
     ];
 }
-
 
 // ══════════════════════════════════════════════════════════════
 // REGISTRAR MODULE FUNCTIONS
@@ -69,57 +53,21 @@ function rh_domain_reseller_getConfigArray(): array
 function rh_domain_reseller_RegisterDomain(array $params): array
 {
     try {
-        // Fetch configuration dynamically from WHMCS database safely
-        $cfg = [];
-        if (class_exists('WHMCS\Database\Capsule')) {
-            $settings = WHMCS\Database\Capsule::table('tblregistrars')
-                ->where('registrar', 'rh_domain_reseller')
-                ->pluck('value', 'setting');
-            foreach ($settings as $setting => $value) {
-                $cfg[$setting] = $value;
-            }
-        }
-        
-        $domain = $params['sld'] . '.' . $params['tld'];
-        $years  = $params['regperiod'];
-        $token  = _rh_domain_getToken();
-
-        if (!$token) return _rh_domain_error('Could not authenticate with parent panel.');
-
+        $conf = _rh_domain_conf();
         $ns = implode(',', array_filter([
-            $params['ns1'] ?? $cfg['default_ns1'] ?? '',
-            $params['ns2'] ?? $cfg['default_ns2'] ?? '',
-            $params['ns3'] ?? '',
-            $params['ns4'] ?? '',
-            $params['ns5'] ?? '',
+            $params['ns1'] ?? '' ?: ($conf['default_ns1'] ?? ''),
+            $params['ns2'] ?? '' ?: ($conf['default_ns2'] ?? ''),
+            $params['ns3'] ?? '', $params['ns4'] ?? '', $params['ns5'] ?? '',
         ]));
 
-        // Compile contact details for the parent registrar module
-        $postData = [
-            'domain'      => $domain,
-            'years'       => $years,
+        // The registrant is your reseller account profile at the parent, so customer details are not sent.
+        $resp = _rh_domain_authed('createDomain', [
+            'domain'      => _rh_domain_name($params),
+            'years'       => (int) $params['regperiod'],
             'nameservers' => $ns,
-            // Registrant contact details passed from WHMCS
-            'firstname'   => $params['firstname'] ?? '',
-            'lastname'    => $params['lastname'] ?? '',
-            'companyname' => $params['companyname'] ?? '',
-            'email'       => $params['email'] ?? '',
-            'address1'    => $params['address1'] ?? '',
-            'address2'    => $params['address2'] ?? '',
-            'city'        => $params['city'] ?? '',
-            'state'       => $params['state'] ?? '',
-            'postcode'    => $params['postcode'] ?? '',
-            'country'     => $params['country'] ?? '',
-            'phonenumber' => $params['phonenumber'] ?? '',
-        ];
-
-        $resp = _rh_domain_call('createDomain', $postData, $token);
-
-        if (($resp['status'] ?? '') === 'success') {
-            return ['success' => true];
-        }
-
-        return _rh_domain_error($resp['message'] ?? 'Registration failed');
+            'noemail'     => 1,
+        ]);
+        return ($resp['status'] ?? '') === 'success' ? ['success' => true] : _rh_domain_error($resp['message'] ?? 'Registration failed');
     } catch (\Exception $e) {
         logModuleCall('rh_domain_reseller', 'RegisterDomain_Error', $params, $e->getMessage());
         return _rh_domain_error($e->getMessage());
@@ -129,16 +77,13 @@ function rh_domain_reseller_RegisterDomain(array $params): array
 function rh_domain_reseller_TransferDomain(array $params): array
 {
     try {
-        $domain   = $params['sld'] . '.' . $params['tld'];
-        $epp      = $params['eppcode'] ?? '';
-        $token    = _rh_domain_getToken();
-
-        if (!$token) return _rh_domain_error('Could not authenticate with parent panel.');
-
-        $resp = _rh_domain_call('transferDomain', ['domain' => $domain, 'epp' => $epp], $token);
-
-        if (($resp['status'] ?? '') === 'success') return ['success' => true];
-        return _rh_domain_error($resp['message'] ?? 'Transfer failed');
+        $resp = _rh_domain_authed('transferDomain', [
+            'domain' => _rh_domain_name($params),
+            'epp'    => $params['eppcode'] ?? '',
+            'years'  => (int) ($params['regperiod'] ?? 1),
+            'noemail' => 1,
+        ]);
+        return ($resp['status'] ?? '') === 'success' ? ['success' => true] : _rh_domain_error($resp['message'] ?? 'Transfer failed');
     } catch (\Exception $e) {
         return _rh_domain_error($e->getMessage());
     }
@@ -147,29 +92,9 @@ function rh_domain_reseller_TransferDomain(array $params): array
 function rh_domain_reseller_RenewDomain(array $params): array
 {
     try {
-         
-         
-        $domain   = $params['sld'] . '.' . $params['tld'];
-        $years    = $params['regperiod'];
-        $token    = _rh_domain_getToken();
-
-        if (!$token) return _rh_domain_error('Could not authenticate with parent panel.');
-
-        $myDomains = _rh_domain_call('getMyDomains', [], $token);
-        $parentDomainId = null;
-        foreach ($myDomains['domains'] ?? [] as $d) {
-            if (strtolower($d['domainname'] ?? '') === strtolower($domain)) {
-                $parentDomainId = $d['id'];
-                break;
-            }
-        }
-
-        if (!$parentDomainId) return _rh_domain_error('Domain not found on parent panel.');
-
-        $resp = _rh_domain_call('renewDomain', ['domainid' => $parentDomainId, 'years' => $years], $token);
-
-        if (($resp['status'] ?? '') === 'success') return ['success' => true];
-        return _rh_domain_error($resp['message'] ?? 'Renewal failed');
+        // The parent looks the domain up by name - no need to download and search the whole domain list.
+        $resp = _rh_domain_authed('renewDomain', ['domain' => _rh_domain_name($params), 'years' => (int) $params['regperiod']]);
+        return ($resp['status'] ?? '') === 'success' ? ['success' => true] : _rh_domain_error($resp['message'] ?? 'Renewal failed');
     } catch (\Exception $e) {
         return _rh_domain_error($e->getMessage());
     }
@@ -178,29 +103,15 @@ function rh_domain_reseller_RenewDomain(array $params): array
 function rh_domain_reseller_GetNameservers(array $params): array
 {
     try {
-        $domain = $params['sld'] . '.' . $params['tld'];
-        $token  = _rh_domain_getToken();
-
-        if (!$token) {
-            return _rh_domain_error('Could not authenticate.');
-        }
-
-        // Call parent API specifically for this domain's nameservers
-        $resp = _rh_domain_call('getNameservers', [
-            'domain' => $domain
-        ], $token);
-
+        $resp = _rh_domain_authed('getNameservers', ['domain' => _rh_domain_name($params)]);
         if (($resp['status'] ?? '') !== 'success') {
             return _rh_domain_error($resp['message'] ?? 'Could not fetch nameservers.');
         }
-
-        return [
-            'ns1' => $resp['ns1'] ?? '',
-            'ns2' => $resp['ns2'] ?? '',
-            'ns3' => $resp['ns3'] ?? '',
-            'ns4' => $resp['ns4'] ?? '',
-            'ns5' => $resp['ns5'] ?? '',
-        ];
+        $out = [];
+        for ($i = 1; $i <= 5; $i++) {
+            $out['ns' . $i] = $resp['ns' . $i] ?? '';
+        }
+        return $out;
     } catch (\Exception $e) {
         return _rh_domain_error($e->getMessage());
     }
@@ -209,32 +120,14 @@ function rh_domain_reseller_GetNameservers(array $params): array
 function rh_domain_reseller_SaveNameservers(array $params): array
 {
     try {
-         
-         
-        $domain   = $params['sld'] . '.' . $params['tld'];
-        $token    = _rh_domain_getToken();
-
-        if (!$token) return _rh_domain_error('Could not authenticate.');
-
-        $myDomains = _rh_domain_call('getMyDomains', [], $token);
-        $parentDomainId = null;
-        foreach ($myDomains['domains'] ?? [] as $d) {
-            if (strtolower($d['domainname'] ?? '') === strtolower($domain)) {
-                $parentDomainId = $d['id'];
-                break;
+        $call = ['domain' => _rh_domain_name($params)];
+        for ($i = 1; $i <= 5; $i++) {
+            if (!empty($params['ns' . $i])) {
+                $call['ns' . $i] = $params['ns' . $i];
             }
         }
-        if (!$parentDomainId) return _rh_domain_error('Domain not found on parent.');
-
-        $callParams = ['domainid' => $parentDomainId];
-        for ($i = 1; $i <= 5; $i++) {
-            if (!empty($params['ns' . $i])) $callParams['ns' . $i] = $params['ns' . $i];
-        }
-
-        $resp = _rh_domain_call('changeNSDomain', $callParams, $token);
-
-        if (($resp['status'] ?? '') === 'success') return ['success' => true];
-        return _rh_domain_error($resp['message'] ?? 'Nameserver update failed');
+        $resp = _rh_domain_authed('changeNSDomain', $call);
+        return ($resp['status'] ?? '') === 'success' ? ['success' => true] : _rh_domain_error($resp['message'] ?? 'Nameserver update failed');
     } catch (\Exception $e) {
         return _rh_domain_error($e->getMessage());
     }
@@ -243,20 +136,8 @@ function rh_domain_reseller_SaveNameservers(array $params): array
 function rh_domain_reseller_GetRegistrarLock(array $params): string
 {
     try {
-         
-         
-        $domain   = $params['sld'] . '.' . $params['tld'];
-        $token    = _rh_domain_getToken();
-
-        if (!$token) return 'unlocked';
-
-        $myDomains = _rh_domain_call('getMyDomains', [], $token);
-        foreach ($myDomains['domains'] ?? [] as $d) {
-            if (strtolower($d['domainname'] ?? '') === strtolower($domain)) {
-                return ($d['reglock'] ?? 0) ? 'locked' : 'unlocked';
-            }
-        }
-        return 'unlocked';
+        $resp = _rh_domain_authed('getDomainLock', ['domain' => _rh_domain_name($params)]);
+        return (($resp['status'] ?? '') === 'success' && !empty($resp['locked'])) ? 'locked' : 'unlocked';
     } catch (\Exception $e) {
         return 'unlocked';
     }
@@ -265,28 +146,8 @@ function rh_domain_reseller_GetRegistrarLock(array $params): string
 function rh_domain_reseller_SaveRegistrarLock(array $params): array
 {
     try {
-         
-         
-        $domain   = $params['sld'] . '.' . $params['tld'];
-        $token    = _rh_domain_getToken();
-        $lock     = $params['lockenabled'] ? 'on' : 'off';
-
-        if (!$token) return _rh_domain_error('Could not authenticate.');
-
-        $myDomains = _rh_domain_call('getMyDomains', [], $token);
-        $parentDomainId = null;
-        foreach ($myDomains['domains'] ?? [] as $d) {
-            if (strtolower($d['domainname'] ?? '') === strtolower($domain)) {
-                $parentDomainId = $d['id'];
-                break;
-            }
-        }
-        if (!$parentDomainId) return _rh_domain_error('Domain not found on parent.');
-
-        $resp = _rh_domain_call('toggleDomainLock', ['domainid' => $parentDomainId, 'lock' => $lock], $token);
-
-        if (($resp['status'] ?? '') === 'success') return ['success' => true];
-        return _rh_domain_error($resp['message'] ?? 'Lock update failed');
+        $resp = _rh_domain_authed('setDomainLock', ['domain' => _rh_domain_name($params), 'lock' => !empty($params['lockenabled']) && $params['lockenabled'] !== 'unlocked' ? 'on' : 'off']);
+        return ($resp['status'] ?? '') === 'success' ? ['success' => true] : _rh_domain_error($resp['message'] ?? 'Lock update failed');
     } catch (\Exception $e) {
         return _rh_domain_error($e->getMessage());
     }
@@ -295,36 +156,20 @@ function rh_domain_reseller_SaveRegistrarLock(array $params): array
 function rh_domain_reseller_GetDNS(array $params): array
 {
     try {
-         
-         
-        $domain   = $params['sld'] . '.' . $params['tld'];
-        $token    = _rh_domain_getToken();
-
-        if (!$token) return _rh_domain_error('Could not authenticate.');
-
-        $myDomains = _rh_domain_call('getMyDomains', [], $token);
-        $parentDomainId = null;
-        foreach ($myDomains['domains'] ?? [] as $d) {
-            if (strtolower($d['domainname'] ?? '') === strtolower($domain)) {
-                $parentDomainId = $d['id'];
-                break;
-            }
+        $resp = _rh_domain_authed('getDNSRecords', ['domain' => _rh_domain_name($params)]);
+        if (($resp['status'] ?? '') !== 'success') {
+            return _rh_domain_error($resp['message'] ?? 'Could not load DNS records.');
         }
-        if (!$parentDomainId) return _rh_domain_error('Domain not found on parent.');
-
-        $resp    = _rh_domain_call('getDNSRecords', ['domainid' => $parentDomainId], $token);
-        $records = $resp['records'] ?? [];
-
-        $dnsRecords = [];
-        foreach ($records as $rec) {
-            $dnsRecords[] = [
+        $dns = [];
+        foreach (($resp['records'] ?? []) as $rec) {
+            $dns[] = [
                 'hostname' => $rec['hostname'] ?? '',
-                'type'     => $rec['type']     ?? 'A',
-                'address'  => $rec['value']    ?? '',
+                'type'     => $rec['type'] ?? 'A',
+                'address'  => $rec['address'] ?? ($rec['value'] ?? ''),
                 'priority' => $rec['priority'] ?? '',
             ];
         }
-        return $dnsRecords;
+        return $dns;
     } catch (\Exception $e) {
         return _rh_domain_error($e->getMessage());
     }
@@ -333,37 +178,20 @@ function rh_domain_reseller_GetDNS(array $params): array
 function rh_domain_reseller_SaveDNS(array $params): array
 {
     try {
-         
-         
-        $domain   = $params['sld'] . '.' . $params['tld'];
-        $token    = _rh_domain_getToken();
-
-        if (!$token) return _rh_domain_error('Could not authenticate.');
-
-        $myDomains = _rh_domain_call('getMyDomains', [], $token);
-        $parentDomainId = null;
-        foreach ($myDomains['domains'] ?? [] as $d) {
-            if (strtolower($d['domainname'] ?? '') === strtolower($domain)) {
-                $parentDomainId = $d['id'];
-                break;
-            }
-        }
-        if (!$parentDomainId) return _rh_domain_error('Domain not found on parent.');
-
         $records = [];
-        foreach ($params['dnsrecords'] ?? [] as $rec) {
+        foreach (($params['dnsrecords'] ?? []) as $rec) {
+            if (($rec['hostname'] ?? '') === '' && ($rec['address'] ?? '') === '') {
+                continue;                                  // WHMCS sends empty spare rows
+            }
             $records[] = [
                 'hostname' => $rec['hostname'] ?? '',
-                'type'     => $rec['type']     ?? 'A',
-                'value'    => $rec['address']  ?? '',
+                'type'     => $rec['type'] ?? 'A',
+                'value'    => $rec['address'] ?? '',
                 'priority' => $rec['priority'] ?? '',
             ];
         }
-
-        $resp = _rh_domain_call('saveDNSRecords', ['domainid' => $parentDomainId, 'records' => $records], $token);
-
-        if (($resp['status'] ?? '') === 'success') return ['success' => true];
-        return _rh_domain_error($resp['message'] ?? 'DNS save failed');
+        $resp = _rh_domain_authed('saveDNSRecords', ['domain' => _rh_domain_name($params), 'records' => json_encode($records)]);
+        return ($resp['status'] ?? '') === 'success' ? ['success' => true] : _rh_domain_error($resp['message'] ?? 'DNS save failed');
     } catch (\Exception $e) {
         return _rh_domain_error($e->getMessage());
     }
@@ -372,75 +200,54 @@ function rh_domain_reseller_SaveDNS(array $params): array
 function rh_domain_reseller_GetEPPCode(array $params): array
 {
     try {
-         
-         
-        $domain   = $params['sld'] . '.' . $params['tld'];
-        $token    = _rh_domain_getToken();
-
-        if (!$token) return _rh_domain_error('Could not authenticate.');
-
-        $resp = _rh_domain_call('getDomainEPP', ['domain' => $domain], $token);
-
-        if (($resp['status'] ?? '') === 'success') {
-            return ['eppcode' => $resp['eppcode'] ?? ''];
-        }
-        return _rh_domain_error($resp['message'] ?? 'EPP fetch failed');
+        $resp = _rh_domain_authed('getDomainEPP', ['domain' => _rh_domain_name($params)]);
+        return ($resp['status'] ?? '') === 'success' ? ['eppcode' => $resp['eppcode'] ?? ''] : _rh_domain_error($resp['message'] ?? 'EPP fetch failed');
     } catch (\Exception $e) {
         return _rh_domain_error($e->getMessage());
     }
 }
 
-// ── NEW FEATURE: Domain Synchronization (`Sync`) ───────────────
+// ── Domain synchronisation (cron) ─────────────────────────────
+/** Finds one domain at the parent by exact name (the parent filters by name, so this is one small call). */
+function _rh_domain_find(string $domain): ?array
+{
+    $resp = _rh_domain_authed('getMyDomains', ['domain' => $domain, 'limit' => 5]);
+    foreach (($resp['domains'] ?? []) as $d) {
+        if (strtolower($d['domainname'] ?? '') === strtolower($domain)) {
+            return $d;
+        }
+    }
+    return null;
+}
+
 function rh_domain_reseller_Sync(array $params): array
 {
     try {
-        $domain   = $params['domain'];
-         
-         
-        
-        // Fallback admin token connection if user context is missing during background cron
-        $token =  _rh_domain_getToken();
-        
-        $myDomains = _rh_domain_call('getMyDomains', [], $token);
-        foreach ($myDomains['domains'] ?? [] as $d) {
-            if (strtolower($d['domainname'] ?? '') === strtolower($domain)) {
-                $status = strtolower($d['status'] ?? '');
-                $isActive = ($status === 'active');
-                $isCancelled = ($status === 'cancelled' || $status === 'terminated');
-                $isTransferredAway = ($status === 'transferred away');
-
-                return [
-                    'active'          => $isActive,
-                    'cancelled'       => $isCancelled,
-                    'transferredAway' => $isTransferredAway,
-                    'expirydate'      => $d['expirydate'] ?? null,
-                ];
-            }
+        $d = _rh_domain_find((string) $params['domain']);
+        if (!$d) {
+            return ['error' => 'Domain not found on parent panel'];
         }
-        return ['error' => 'Domain not found on parent panel'];
+        $status = strtolower($d['status'] ?? '');
+        return [
+            'active'          => $status === 'active',
+            'cancelled'       => in_array($status, ['cancelled', 'terminated'], true),
+            'transferredAway' => $status === 'transferred away',
+            'expirydate'      => !empty($d['expirydate']) && $d['expirydate'] !== '0000-00-00' ? $d['expirydate'] : null,
+        ];
     } catch (\Exception $e) {
         return ['error' => $e->getMessage()];
     }
 }
 
-// ── NEW FEATURE: Transfer Synchronization (`TransferSync`) ─────
 function rh_domain_reseller_TransferSync(array $params): array
 {
     try {
-        $domain   = $params['domain'];
-         $token =  _rh_domain_getToken();
-
-        $myDomains = _rh_domain_call('getMyDomains', [], $token);
-        foreach ($myDomains['domains'] ?? [] as $d) {
-            if (strtolower($d['domainname'] ?? '') === strtolower($domain)) {
-                $status = strtolower($d['status'] ?? '');
-                if ($status === 'active') {
-                    return [
-                        'completed'  => true,
-                        'expirydate' => $d['expirydate'] ?? null,
-                    ];
-                }
-            }
+        $d = _rh_domain_find((string) $params['domain']);
+        if ($d && strtolower($d['status'] ?? '') === 'active') {
+            return ['completed' => true, 'expirydate' => $d['expirydate'] ?? null];
+        }
+        if ($d && in_array(strtolower($d['status'] ?? ''), ['cancelled', 'terminated', 'fraud'], true)) {
+            return ['failed' => true, 'reason' => 'The transfer was cancelled at the parent panel.'];
         }
         return ['completed' => false];
     } catch (\Exception $e) {
@@ -448,38 +255,20 @@ function rh_domain_reseller_TransferSync(array $params): array
     }
 }
 
-// ── NEW FEATURE: WHOIS Contact Details Management ─────────────
+// ── WHOIS contact details ─────────────────────────────────────
+// Registrations use the profile of your reseller account at the parent, so that is what is shown. Saving is refused:
+// the parent's updateContactDetails changes the reseller's OWN profile, and customer edits must never overwrite it.
 function rh_domain_reseller_GetContactDetails(array $params): array
 {
     try {
-         
-         
-        $domain   = $params['sld'] . '.' . $params['tld'];
-        $token    = _rh_domain_getToken();
-
-        if (!empty($params['customadminpassword'])) {
-            // Fallback or handle custom parameters if required
-        }
-
-        $resp = _rh_domain_call('getClientSummary', [], $token);
+        $resp = _rh_domain_authed('getClientSummary');
         $c = $resp['client'] ?? [];
-
-        // Return standard WHMCS registrant contact mapping structure
-        return [
-            'Registrant' => [
-                'First Name'   => $c['firstname'] ?? '',
-                'Last Name'    => $c['lastname'] ?? '',
-                'Company Name' => $c['companyname'] ?? '',
-                'Email Address'=> $c['email'] ?? '',
-                'Address 1'    => $c['address1'] ?? '',
-                'Address 2'    => $c['address2'] ?? '',
-                'City'         => $c['city'] ?? '',
-                'State'        => $c['state'] ?? '',
-                'Postcode'     => $c['postcode'] ?? '',
-                'Country'      => $c['country'] ?? '',
-                'Phone Number' => $c['phonenumber'] ?? '',
-            ],
-        ];
+        return ['Registrant' => [
+            'First Name' => $c['firstname'] ?? '', 'Last Name' => $c['lastname'] ?? '', 'Company Name' => $c['companyname'] ?? '',
+            'Email Address' => $c['email'] ?? '', 'Address 1' => $c['address1'] ?? '', 'Address 2' => $c['address2'] ?? '',
+            'City' => $c['city'] ?? '', 'State' => $c['state'] ?? '', 'Postcode' => $c['postcode'] ?? '', 'Country' => $c['country'] ?? '',
+            'Phone Number' => $c['phonenumber'] ?? '',
+        ]];
     } catch (\Exception $e) {
         return [];
     }
@@ -487,107 +276,55 @@ function rh_domain_reseller_GetContactDetails(array $params): array
 
 function rh_domain_reseller_SaveContactDetails(array $params): array
 {
-    try {
-         
-         
-        $token    = _rh_domain_getToken();
-
-        $contact  = $params['contactdetails']['Registrant'] ?? [];
-        $updatePayload = [
-            'firstname'   => $contact['First Name'] ?? '',
-            'lastname'    => $contact['Last Name'] ?? '',
-            'companyname' => $contact['Company Name'] ?? '',
-            'address1'    => $contact['Address 1'] ?? '',
-            'address2'    => $contact['Address 2'] ?? '',
-            'city'        => $contact['City'] ?? '',
-            'state'       => $contact['State'] ?? '',
-            'postcode'    => $contact['Postcode'] ?? '',
-            'country'     => $contact['Country'] ?? '',
-            'phonenumber' => $contact['Phone Number'] ?? '',
-        ];
-
-        $resp = _rh_domain_call('updateContactDetails', $updatePayload, $token);
-        if (($resp['status'] ?? '') === 'success') return ['success' => true];
-
-        return _rh_domain_error($resp['message'] ?? 'Failed to update contact details');
-    } catch (\Exception $e) {
-        return _rh_domain_error($e->getMessage());
-    }
+    return _rh_domain_error('Contact details of this domain are managed by your reseller account at the parent panel and cannot be edited here. Update your reseller profile in the Reseller Dashboard instead.');
 }
 
+// ── Domain lookup + TLD price import ──────────────────────────
 function rh_domain_reseller_CheckAvailability(array $params): ResultsList
 {
     $results = new ResultsList();
-
     try {
-        $token    = '';
-        $token =  _rh_domain_getToken();
-
         foreach ($params['domains'] ?? [] as $domainObj) {
-            $sld    = $domainObj->getSld();
-            $tld    = $domainObj->getTld();
-            $domain = $sld . '.' . $tld;
-
-            $resp = _rh_domain_call('searchDomain', ['domain' => $domain], $token);
+            $sld = $domainObj->getSld();
+            $tld = $domainObj->getTld();
+            $resp = _rh_domain_authed('searchDomain', ['domain' => $sld . '.' . $tld]);
 
             $result = new \WHMCS\Domain\Registrar\SearchResult($sld, $tld);
-            $result->setStatus(
-                ($resp['available'] ?? false)
+            if (($resp['status'] ?? '') === 'error') {
+                $result->setStatus(\WHMCS\Domain\Registrar\SearchResult::STATUS_UNKNOWN);
+            } else {
+                $result->setStatus(($resp['available'] ?? false)
                     ? \WHMCS\Domain\Registrar\SearchResult::STATUS_NOT_REGISTERED
-                    : \WHMCS\Domain\Registrar\SearchResult::STATUS_REGISTERED
-            );
+                    : \WHMCS\Domain\Registrar\SearchResult::STATUS_REGISTERED);
+            }
             $results->append($result);
         }
     } catch (\Exception $e) {
-        // Return empty on exception
+        // return what we have
     }
-
     return $results;
 }
 
 function rh_domain_reseller_GetTLDPricing(array $params): ResultsList
 {
     $results = new ResultsList();
-
     try {
-        $currencyId = $params['currencyId'] ?? 1;
-        
-        // Fetch token using the admin/reseller credentials
-        $token = _rh_domain_getToken();
-        
-        $resp    = _rh_domain_call('domainPricing', ['currencyid' => $currencyId], $token);
+        $resp    = _rh_domain_authed('domainPricing', ['currencyid' => $params['currencyId'] ?? 1]);
         $pricing = $resp['pricing'] ?? $resp['tlds'] ?? [];
-
-        if (empty($pricing)) {
-            return $results;
-        }
-
-        // Get currency code returned by parent API or default to USD
         $currencyCode = $resp['currency']['code'] ?? 'USD';
 
-        foreach ($pricing as $tld => $tldData) {
-            $extension = '.' . ltrim($tld, '.');
-
-            // Extract 1-year baseline prices
-            $registerPrice = (float) ($tldData['register']['1'] ?? $tldData['register'][1] ?? 0);
-            $renewPrice    = (float) ($tldData['renew']['1']    ?? $tldData['renew'][1]    ?? 0);
-            $transferPrice = (float) ($tldData['transfer']['1'] ?? $tldData['transfer'][1] ?? 0);
-
-            // Construct the WHMCS ImportItem
+        foreach ($pricing as $tld => $d) {
             $item = (new ImportItem())
-                ->setExtension($extension)
-                ->setMinYears(1)
-                ->setMaxYears(10)
-                ->setRegisterPrice($registerPrice)
-                ->setRenewPrice($renewPrice)
-                ->setTransferPrice($transferPrice)
+                ->setExtension('.' . ltrim($tld, '.'))
+                ->setMinYears(1)->setMaxYears(10)
+                ->setRegisterPrice((float) ($d['register']['1'] ?? $d['register'][1] ?? 0))
+                ->setRenewPrice((float) ($d['renew']['1'] ?? $d['renew'][1] ?? 0))
+                ->setTransferPrice((float) ($d['transfer']['1'] ?? $d['transfer'][1] ?? 0))
                 ->setCurrency($currencyCode);
-
             $results->append($item);
         }
     } catch (\Exception $e) {
         logModuleCall('rh_domain_reseller', 'GetTLDPricing_Error', $params, $e->getMessage());
     }
-
     return $results;
 }
