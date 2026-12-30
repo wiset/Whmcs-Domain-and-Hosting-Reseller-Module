@@ -1,6 +1,6 @@
 <?php
 /**
- * RH Hosting Reseller - WHMCS Server Module (v2.0.0)
+ * RH Hosting Reseller - WHMCS Server Module (v2.1.0)
  * ─────────────────────────────────────────────
  * Install on CHILD WHMCS
  * Path: /modules/servers/rh_hosting_reseller/rh_hosting_reseller.php
@@ -303,6 +303,31 @@ function rh_hosting_reseller_ChangePassword(array $params): string
     }
 }
 
+/**
+ * Renew - called when the customer pays a renewal invoice on THIS WHMCS (see hooks.php) and by the admin button
+ * "Renew" on the service page. The parent charges your wallet at your tier price and extends the service.
+ * Safe to run twice: a service that is not due yet is not charged again.
+ */
+function rh_hosting_reseller_Renew(array $params): string
+{
+    try {
+        $server    = _rh_hosting_getServer($params);
+        $token     = _rh_hosting_getToken($server);
+        $serviceid = _rh_hosting_parentServiceId($params);
+
+        if (!$serviceid) return 'error|parent_service_id custom field not set on this service.';
+        if (!$token)     return 'error|Could not authenticate with parent panel.';
+
+        $resp = _rh_hosting_call($server, 'renewService', ['service_id' => $serviceid], true, $token);
+        if (($resp['status'] ?? '') === 'success') {
+            return 'success';                      // renewed, or already renewed (nothing charged)
+        }
+        return 'error|' . ($resp['message'] ?? 'Renewal failed at the parent panel.');
+    } catch (\Exception $e) {
+        return 'error|' . $e->getMessage();
+    }
+}
+
 function rh_hosting_reseller_ServiceSingleSignOn(array $params): array
 {
     try {
@@ -459,7 +484,7 @@ function _rh_hosting_adminPanel(string $type, array $caps): string
 
 function rh_hosting_reseller_AdminCustomButtonArray(): array
 {
-    return ['Sync From Parent' => 'SyncFromParent'];
+    return ['Sync From Parent' => 'SyncFromParent', 'Renew At Parent' => 'Renew'];
 }
 
 /** Pulls IP / username from the parent into this WHMCS service (fixes drift after changes at the parent). */
